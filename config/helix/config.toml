@@ -80,6 +80,10 @@ B = ["move_prev_sub_word_start"]
 h = "@*%s<up><ret>"
 
 [keys.normal.space.w]
+h = ':sh rex focus -s "${REX_BLOCK:?not in Rex}" left'
+j = ':sh rex focus -s "${REX_BLOCK:?not in Rex}" down'
+k = ':sh rex focus -s "${REX_BLOCK:?not in Rex}" up'
+l = ':sh rex focus -s "${REX_BLOCK:?not in Rex}" right'
 d = ["vsplit"]
 
 [keys.select]
