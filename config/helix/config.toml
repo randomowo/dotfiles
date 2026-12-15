@@ -15,6 +15,8 @@ idle-timeout = 10
 bufferline = "always"
 cursorline = true
 end-of-line-diagnostics = "disable"
+auto-reload = true
+inline-blame = false
 
 [editor.auto-save]
 focus-lost = true
@@ -80,11 +82,15 @@ B = ["move_prev_sub_word_start"]
 h = "@*%s<up><ret>"
 
 [keys.normal.space.w]
-h = ':sh rex focus -s "${REX_BLOCK:?not in Rex}" left'
-j = ':sh rex focus -s "${REX_BLOCK:?not in Rex}" down'
-k = ':sh rex focus -s "${REX_BLOCK:?not in Rex}" up'
-l = ':sh rex focus -s "${REX_BLOCK:?not in Rex}" right'
-d = ["vsplit"]
+h = ':sh rex do ~/.config/rex/hx-focus.lua direction=left source="${REX_BLOCK:?not in Rex}" >/dev/null'
+j = ':sh rex do ~/.config/rex/hx-focus.lua direction=down source="${REX_BLOCK:?not in Rex}" >/dev/null'
+k = ':sh rex do ~/.config/rex/hx-focus.lua direction=up source="${REX_BLOCK:?not in Rex}" >/dev/null'
+l = ':sh rex do ~/.config/rex/hx-focus.lua direction=right source="${REX_BLOCK:?not in Rex}" >/dev/null'
+s = ':sh rex split -b "${REX_BLOCK:?not in Rex}" --split=below --cwd "$PWD" --shell=none -- "${HX_BIN:?no session}" --attach "$HX_SESSION" --from-view "$HX_VIEW_ID" >/dev/null'
+d = ':sh rex split -b "${REX_BLOCK:?not in Rex}" --split=right --cwd "$PWD" --shell=none -- "${HX_BIN:?no session}" --attach "$HX_SESSION" --from-view "$HX_VIEW_ID" >/dev/null'
+
+[keys.popup]
+F1 = "open_popup_buffer"
 
 [keys.select]
 W = ["move_next_sub_word_end"]
