@@ -1,13 +1,94 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { isKeyRelease, matchesKey, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const statusKey = "background-commands";
+
+const rpc = "subagents:rpc:v1";
+const refreshEvents = [
+	`${rpc}:ready`,
+	"subagent:jobs-changed",
+	"subagent:async-started",
+	"subagent:child-status",
+	"subagent:async-complete",
+	"subagent:process-terminal",
+];
+
+type FleetReply = {
+	success?: boolean;
+	data?: { fleet?: { totalActive?: number } };
+};
+
+function trackSubagents(pi: ExtensionAPI, onCount: (count: number) => void) {
+	let refresh: (() => void) | undefined;
+	let dispose: (() => void) | undefined;
+
+	pi.on("session_start", (_event, ctx) => {
+		dispose?.();
+		if (!ctx.hasUI) return;
+
+		let scheduled: ReturnType<typeof setTimeout> | undefined;
+		let cancelRequest: (() => void) | undefined;
+		let dirty = false;
+
+		function scheduleRefresh() {
+			dirty = true;
+			if (scheduled !== undefined || cancelRequest) return;
+			scheduled = setTimeout(readStatus, 250);
+		}
+
+		function readStatus() {
+			scheduled = undefined;
+			dirty = false;
+			const requestId = randomUUID();
+			const timeout = setTimeout(finish, 5000);
+			const unsubscribe = pi.events.on(`${rpc}:reply:${requestId}`, (raw) => {
+				const reply = raw as FleetReply | undefined;
+				const count = reply?.success ? reply.data?.fleet?.totalActive : undefined;
+				if (typeof count === "number") {
+					onCount(count);
+				}
+				finish();
+			});
+			cancelRequest = () => {
+				clearTimeout(timeout);
+				unsubscribe();
+				cancelRequest = undefined;
+			};
+			pi.events.emit(`${rpc}:request`, { version: 1, requestId, method: "status" });
+
+			function finish() {
+				cancelRequest?.();
+				if (dirty) scheduleRefresh();
+			}
+		}
+
+		const unsubscribe = refreshEvents.map((event) => pi.events.on(event, scheduleRefresh));
+		refresh = scheduleRefresh;
+		dispose = () => {
+			refresh = undefined;
+			clearTimeout(scheduled);
+			cancelRequest?.();
+			for (const off of unsubscribe) off();
+				dispose = undefined;
+		};
+		scheduleRefresh();
+	});
+
+	pi.on("tool_execution_update", (event) => {
+		if (event.toolName === "subagent") refresh?.();
+	});
+	pi.on("tool_execution_end", (event) => {
+		if (event.toolName === "subagent") refresh?.();
+	});
+	pi.on("session_shutdown", () => dispose?.());
+}
 
 interface Job {
 	pid: number;
@@ -35,47 +116,83 @@ async function readTail(path: string) {
 export default function (pi: ExtensionAPI) {
 	let session: ExtensionContext | undefined;
 	const jobs: Job[] = [];
-
-	let selected = false;
+	let active = 0;
 	let arrowNavigation = false;
+	type Tab = "jobs" | "subagents";
+	let selected: Tab | undefined;
+
+	function firstTab(): Tab | undefined {
+		return jobs.length ? "jobs" : active ? "subagents" : undefined;
+	}
 
 	function updateStatus() {
 		if (!session) return;
-		const count = jobs.filter(job => !job.exit).length;
-		const label = count ? `Jobs: ${count} running` : `Jobs: ${jobs.length} finished`;
-		const text = selected ? session.ui.theme.fg("accent", `▶ ${label} · Enter open`) : `${arrowNavigation ? "↓" : "/jobs"} ${label}`;
-		session.ui.setStatus(statusKey, jobs.length ? text : undefined);
+		if (selected === "subagents" && !active) selected = undefined;
+		const { ui } = session;
+		const labels: string[] = [];
+		function add(tab: Tab, label: string) {
+			labels.push(selected === tab ? ui.theme.fg("accent", `▶ ${label}`) : label);
+		}
+		if (jobs.length) {
+			const count = jobs.filter(job => !job.exit).length;
+			add("jobs", count ? `Jobs: ${count} running` : `Jobs: ${jobs.length} finished`);
+		}
+		if (active) add("subagents", `Subagents: ${active} active`);
+		const prefix = arrowNavigation && !selected ? "↓ " : "";
+		const hint = selected ? (labels.length > 1 ? " · ← → switch · Enter open" : " · Enter open") : "";
+		session.ui.setStatus(statusKey, labels.length ? prefix + labels.join("    ") + hint : undefined);
 	}
+
+	trackSubagents(pi, count => {
+		active = count;
+		updateStatus();
+	});
 
 	pi.on("session_start", (_event, ctx) => {
 		if (!ctx.hasUI) return;
 		session = ctx;
 		arrowNavigation = ctx.mode === "tui" && !ctx.ui.getEditorComponent();
 		if (!arrowNavigation) return;
-		class JobsEditor extends CustomEditor {
+		class FooterEditor extends CustomEditor {
 			override handleInput(data: string) {
-				if (jobs.length && !this.getText() && !this.isShowingAutocomplete() && matchesKey(data, "down")) {
-					selected = true;
+				if (selected && isKeyRelease(data)) return;
+				const tab = firstTab();
+				const available = tab && !this.getText() && !this.isShowingAutocomplete();
+				if (available && matchesKey(data, "down")) {
+					selected ??= tab;
 					updateStatus();
 					return;
 				}
 				if (selected) {
-					selected = false;
-					updateStatus();
-					if (matchesKey(data, "enter")) {
-						void showJobs(ctx).catch(error => ctx.ui.notify(String(error), "error"));
+					if (available && (matchesKey(data, "left") || matchesKey(data, "right"))) {
+						if (jobs.length && active) selected = selected === "jobs" ? "subagents" : "jobs";
+						updateStatus();
 						return;
 					}
-					if (matchesKey(data, "up") || matchesKey(data, "escape")) return;
+					const target = selected;
+					selected = undefined;
+					updateStatus();
+					if (available && matchesKey(data, "enter")) {
+						if (target === "jobs") {
+							void showJobs(ctx).catch(error => ctx.ui.notify(String(error), "error"));
+						} else if (pi.getCommands().some(command => command.name === "subagents-fleet" && command.source === "extension")) {
+							this.onSubmit?.("/subagents-fleet");
+						} else {
+							ctx.ui.notify("/subagents-fleet is not registered.", "warning");
+						}
+						return;
+					}
+					if (available && (matchesKey(data, "up") || matchesKey(data, "escape"))) return;
 				}
 				super.handleInput(data);
 			}
 		}
-		ctx.ui.setEditorComponent((tui, theme, keys) => new JobsEditor(tui, theme, keys));
+		ctx.ui.setEditorComponent((tui, theme, keys) => new FooterEditor(tui, theme, keys));
 	});
 	pi.on("session_shutdown", () => {
 		jobs.length = 0;
-		selected = false;
+		active = 0;
+		selected = undefined;
 		updateStatus();
 		session = undefined;
 	});
