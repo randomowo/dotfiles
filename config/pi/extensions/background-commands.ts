@@ -94,7 +94,6 @@ interface Job {
 	pid: number;
 	command: string;
 	log: string;
-	exit?: string;
 }
 
 function clean(text: string) {
@@ -116,6 +115,7 @@ async function readTail(path: string) {
 export default function (pi: ExtensionAPI) {
 	let session: ExtensionContext | undefined;
 	const jobs: Job[] = [];
+	const onRemoval = new Set<(index: number) => void>();
 	let active = 0;
 	let arrowNavigation = false;
 	type Tab = "jobs" | "subagents";
@@ -127,16 +127,13 @@ export default function (pi: ExtensionAPI) {
 
 	function updateStatus() {
 		if (!session) return;
-		if (selected === "subagents" && !active) selected = undefined;
+		if ((selected === "jobs" && !jobs.length) || (selected === "subagents" && !active)) selected = undefined;
 		const { ui } = session;
 		const labels: string[] = [];
 		function add(tab: Tab, label: string) {
 			labels.push(selected === tab ? ui.theme.fg("accent", `▶ ${label}`) : label);
 		}
-		if (jobs.length) {
-			const count = jobs.filter(job => !job.exit).length;
-			add("jobs", count ? `Jobs: ${count} running` : `Jobs: ${jobs.length} finished`);
-		}
+		if (jobs.length) add("jobs", `Jobs: ${jobs.length} running`);
 		if (active) add("subagents", `Subagents: ${active} active`);
 		const prefix = arrowNavigation && !selected ? "↓ " : "";
 		const hint = selected ? (labels.length > 1 ? " · ← → switch · Enter open" : " · Enter open") : "";
@@ -204,11 +201,10 @@ export default function (pi: ExtensionAPI) {
 
 	async function showJobs(ctx: ExtensionContext) {
 		if (ctx.mode !== "tui") return ctx.ui.notify("/jobs requires the terminal UI.", "warning");
-		if (!jobs.length) return ctx.ui.notify("No background commands in this session.", "info");
+		if (!jobs.length) return ctx.ui.notify("No background commands running.", "info");
 
 		await ctx.ui.custom<void>((tui, theme, keys, done) => {
-			let index = jobs.findLastIndex(job => !job.exit);
-			if (index < 0) index = jobs.length - 1;
+			let index = jobs.length - 1;
 			let output = "";
 			let confirming = false;
 			let message = "";
@@ -224,18 +220,29 @@ export default function (pi: ExtensionAPI) {
 				reading = false;
 				if (disposed || job !== jobs[index]) return;
 				output = text;
-				if (job.exit) {
+				tui.requestRender();
+			}
+
+			function removed(position: number) {
+				if (!jobs.length) return done();
+				if (position < index) index--;
+				else if (position === index) {
+					index = Math.min(index, jobs.length - 1);
 					confirming = false;
 					message = "";
+					output = "";
+					void refresh();
 				}
 				tui.requestRender();
 			}
 
+			onRemoval.add(removed);
 			void refresh();
 			const timer = setInterval(refresh, 750);
 			return {
 				dispose() {
 					disposed = true;
+					onRemoval.delete(removed);
 					clearInterval(timer);
 				},
 				invalidate() {},
@@ -244,12 +251,12 @@ export default function (pi: ExtensionAPI) {
 					if (!job) return [];
 					const start = Math.max(0, Math.min(index - 2, jobs.length - 5));
 					const rows = jobs.slice(start, start + 5).map(item => {
-						const label = `${item.pid}  ${item.exit ?? "running"}  ${item.command}`;
+						const label = `${item.pid}  running  ${item.command}`;
 						return item === job ? theme.fg("accent", "> " + label) : "  " + label;
 					});
-					const hint = confirming && !job.exit
+					const hint = confirming
 						? theme.fg("warning", `Stop process group ${job.pid}? Enter yes · Esc cancel`)
-						: "↑↓ select · " + (job.exit ? "" : "s stop · ") + "Esc close";
+						: "↑↓ select · s stop · Esc close";
 					const height = Math.max(1, Math.min(16, tui.terminal.rows - rows.length - 7));
 					const rule = theme.fg("dim", "─".repeat(width));
 					return [
@@ -272,15 +279,13 @@ export default function (pi: ExtensionAPI) {
 					} else if (confirming) {
 						if (!keys.matches(data, "tui.select.confirm")) return;
 						confirming = false;
-						if (!job.exit) {
-							try {
-								process.kill(-job.pid, "SIGTERM");
-								message = "SIGTERM sent · Esc close";
-							} catch (error) {
-								message = theme.fg("error", String(error));
-							}
+						try {
+							process.kill(-job.pid, "SIGTERM");
+							message = "SIGTERM sent · Esc close";
+						} catch (error) {
+							message = theme.fg("error", String(error));
 						}
-					} else if (data === "s" && !job.exit) {
+					} else if (data === "s") {
 						confirming = true;
 					} else if (keys.matches(data, "tui.select.up") || keys.matches(data, "tui.select.down")) {
 						const step = keys.matches(data, "tui.select.up") ? -1 : 1;
@@ -320,9 +325,12 @@ export default function (pi: ExtensionAPI) {
 				await once(child, "spawn");
 				const pid = child.pid!;
 				const job: Job = { pid, command: clean(command).replaceAll("\n", " "), log };
-				child.once("exit", (code, signal) => {
-					job.exit = signal ?? `exit ${code}`;
-					if (session === owner) updateStatus();
+				child.once("exit", () => {
+					const index = jobs.indexOf(job);
+					if (index < 0) return;
+					jobs.splice(index, 1);
+					updateStatus();
+					for (const removed of onRemoval) removed(index);
 				});
 				child.unref();
 				if (session === owner) {
